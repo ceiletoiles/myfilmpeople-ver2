@@ -5,6 +5,7 @@ import time
 import zipfile
 from datetime import date
 from decimal import Decimal
+from uuid import uuid4
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
@@ -100,6 +101,71 @@ class NewMovieHelpersTests(TestCase):
 		filtered = filter_movie_ids_by_release_date(movie_ids, release_dates, not_before=date(2025, 1, 1))
 
 		self.assertEqual(filtered, {2, 3})
+
+
+class SyncAllFollowedArrivalTests(TestCase):
+	def test_stale_person_refresh_does_not_replace_arrival_baseline(self) -> None:
+		from .views.sync_jobs import _run_sync_all_followed_job, _sync_job_set
+
+		user = get_user_model().objects.create_user(username="sync-arrivals-user", password="pw")
+		existing_credit = {
+			"id": 101,
+			"title": "Existing Film",
+			"media_type": "movie",
+			"release_date": "2020-01-01",
+		}
+		new_credit = {
+			"id": 202,
+			"title": "Upcoming Film",
+			"media_type": "movie",
+			"release_date": "2099-01-01",
+		}
+		fresh_credits = {"cast": [existing_credit, new_credit], "crew": []}
+		person = Person.objects.create(
+			tmdb_id=77,
+			name="Followed Person",
+			tmdb_raw={},
+			tmdb_credits_raw={"cast": [existing_credit], "crew": []},
+		)
+		PersonFollow.objects.create(user=user, person=person, role="Actor")
+
+		def sync_person(tmdb_id: int, *, force: bool = False) -> Person:
+			# A stale non-forced lookup refreshes the database before the sync
+			# job captures its baseline in the regression scenario.
+			person_to_sync = Person.objects.get(tmdb_id=tmdb_id)
+			if not force:
+				person_to_sync.tmdb_credits_raw = fresh_credits
+				person_to_sync.save(update_fields=["tmdb_credits_raw", "updated_at"])
+			else:
+				person_to_sync.tmdb_credits_raw = fresh_credits
+				person_to_sync.tmdb_last_sync_at = timezone.now()
+				person_to_sync.save(update_fields=["tmdb_credits_raw", "tmdb_last_sync_at", "updated_at"])
+			return person_to_sync
+
+		job_id = uuid4()
+		_sync_job_set(job_id, {"job_id": str(job_id), "user_id": user.id, "status": "running"})
+		try:
+			with (
+				patch("catalog.views.sync_jobs.get_or_sync_person", side_effect=sync_person) as sync_mock,
+				patch(
+					"catalog.tmdb.TMDbClient.from_settings",
+					return_value=SimpleNamespace(get_movie_changes=lambda movie_id: {}),
+				),
+			):
+				_run_sync_all_followed_job(
+					job_id=job_id,
+					user_id=user.id,
+					person_ids=[person.tmdb_id],
+					company_ids=[],
+					max_company_pages=None,
+					sync_scope="all",
+				)
+
+			self.assertEqual(sync_mock.call_args_list, [((person.tmdb_id,), {"force": True})])
+			arrival = NewMovieArrival.objects.get(user=user, movie__tmdb_id=new_credit["id"])
+			self.assertEqual(arrival.movie.tmdb_id, new_credit["id"])
+		finally:
+			cache.delete(f"syncjob:v1:{job_id}")
 
 
 class ConnectPageTests(TestCase):

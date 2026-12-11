@@ -11,7 +11,7 @@ from django.urls import reverse
 from django.utils import timezone
 from django.utils.http import url_has_allowed_host_and_scheme
 
-from ..models import CompanyFollow, PersonFollow
+from ..models import CompanyFollow, Person, PersonFollow
 from ..new_movie_helpers import (
 	build_person_comeback_event_meta,
 	extract_movie_ids_from_credits,
@@ -182,19 +182,16 @@ def _run_sync_all_followed_job(
 				current_sub_total=0,
 			)
 			try:
-				person = get_or_sync_person(pid, force=False)
-				if _sync_job_abort_if_cancel_requested(job_id):
-					return
-				try:
-					person.refresh_from_db(fields=["tmdb_credits_raw", "tmdb_last_sync_at"])
-				except Exception:
-					pass
-				old_credits = person.tmdb_credits_raw or {}
+				old_credits = Person.objects.filter(tmdb_id=pid).values_list(
+					"tmdb_credits_raw", flat=True
+				).first() or {}
 				old_movie_ids = extract_movie_ids_from_credits(old_credits)
 				old_release_dates = extract_movie_release_dates_from_credits(old_credits)
 				old_baseline_present = isinstance(old_credits.get("cast"), list) or isinstance(
 					old_credits.get("crew"), list
 				)
+				if _sync_job_abort_if_cancel_requested(job_id):
+					return
 
 				person = get_or_sync_person(pid, force=True)
 				person_label = person.name or person_label
